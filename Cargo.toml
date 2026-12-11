@@ -40,9 +40,16 @@ linux = ["x11", "wayland"]
 freebsd = ["x11"]
 
 [dependencies]
+# ============================================================================
+# OpenKit is a FULLY CUSTOM-RENDERED UI toolkit - NO GTK, NO Qt, NO native widgets
+# All rendering is done via wgpu (GPU) or skia-rs (CPU) + softbuffer presentation
+# Windowing uses winit which talks directly to X11/Wayland/Win32/Cocoa
+# ============================================================================
+
 # Proc macros (optional, enabled by default)
 openkit-macros = { version = "0.1.3", path = "openkit-macros", optional = true }
-# Windowing
+
+# Windowing - pure Rust, talks directly to display servers (no GTK/Qt)
 winit = "0.30"
 
 # GPU Rendering (optional, enabled by default)
@@ -51,8 +58,14 @@ wgpu = { version = "23", optional = true }
 # Vertex buffer data casting (required for GPU)
 bytemuck = { version = "1", features = ["derive"] }
 
-# CPU Rendering fallback
-tiny-skia = "0.11"
+# CPU Rendering (pure Rust Skia reimplementation)
+skia-rs-safe = "0.1"
+
+# Software buffer for CPU rendering presentation (X11 and Wayland native, no GTK)
+softbuffer = { version = "0.4", features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+
+# Alternative framebuffer for debugging
+minifb = "0.27"
 
 # Text rendering
 cosmic-text = "0.12"
@@ -89,7 +102,7 @@ smallvec = "1"
 unicode-segmentation = "1"
 
 # NOTE: OpenKit does NOT depend on platform-specific UI libraries.
-# All rendering (windows, widgets, chrome) is done via wgpu/tiny-skia.
+# All rendering (windows, widgets, chrome) is done via wgpu/skia-rs.
 # Platform windowing is handled entirely by winit.
 
 [dev-dependencies]
@@ -141,3 +154,7 @@ path = "examples/angular_style.rs"
 [[example]]
 name = "custom_css"
 path = "examples/custom_css.rs"
+
+[[example]]
+name = "softbuffer_test"
+path = "examples/softbuffer_test.rs"
