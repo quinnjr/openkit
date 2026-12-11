@@ -1,7 +1,7 @@
 //! Windows platform detection utilities.
 //!
 //! OpenKit renders its own chrome - this module only provides detection utilities.
-//! No Windows-specific UI libraries are used; all rendering is done via wgpu/tiny-skia.
+//! No Windows-specific UI libraries are used; all rendering is done via wgpu/skia-rs.
 
 #![cfg(target_os = "windows")]
 
