@@ -161,7 +161,7 @@ impl Widget for BrowserToolbar {
         let addr_rect = Rect::new(addr_x, addr_y, addr_width, addr_height);
 
         painter.fill_rounded_rect(addr_rect, theme.colors.background, BorderRadius::all(8.0));
-        painter.stroke_rounded_rect(addr_rect, theme.colors.border, 1.0, BorderRadius::all(8.0));
+        painter.stroke_rounded_rect(addr_rect, theme.colors.border, BorderRadius::all(8.0), 1.0);
 
         // Security icon
         painter.draw_text(

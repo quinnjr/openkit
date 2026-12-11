@@ -113,7 +113,7 @@ impl Widget for FindBar {
         };
 
         painter.fill_rounded_rect(input_rect, theme.colors.background, BorderRadius::all(6.0));
-        painter.stroke_rounded_rect(input_rect, border_color, 1.0, BorderRadius::all(6.0));
+        painter.stroke_rounded_rect(input_rect, border_color, BorderRadius::all(6.0), 1.0);
 
         // Query text
         let text_x = input_x + 8.0;

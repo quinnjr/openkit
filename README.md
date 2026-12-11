@@ -2,11 +2,20 @@
 
 A cross-platform CSS-styled UI framework for Rust.
 
-OpenKit provides a consistent, beautiful desktop application experience across Windows, macOS, and Linux with CSS-powered styling and a Tailwind-inspired design system.
+OpenKit provides a consistent, beautiful desktop application experience across Windows, macOS, Linux, and FreeBSD with CSS-powered styling and a Tailwind-inspired design system.
+
+## Supported Platforms
+
+| Platform | Backend | GPU API | Status |
+|----------|---------|---------|--------|
+| Windows 10+ | Win32 | Direct3D 12 / Vulkan | ✅ Fully Supported |
+| macOS 10.15+ | Cocoa | Metal | ✅ Fully Supported |
+| Linux | X11 / Wayland | Vulkan / OpenGL | ✅ Fully Supported |
+| FreeBSD | X11 | Vulkan / OpenGL | ✅ Fully Supported |
 
 ## Features
 
-- **Cross-Platform**: Native look and feel on Windows, macOS, and Linux
+- **Cross-Platform**: Native look and feel on Windows, macOS, Linux, and FreeBSD
 - **CSS Styling**: Style your UI with familiar CSS syntax
 - **GPU Accelerated**: High-performance rendering with wgpu (with CPU fallback)
 - **Rich Widget Set**: 30+ widgets for building complete desktop applications
@@ -74,53 +83,7 @@ OpenKit includes a comprehensive widget set:
 
 ## Styling
 
-OpenKit uses a Tailwind CSS-inspired design system. Style widgets with CSS classes:
-
-```rust
-use openkit::prelude::*;
-
-fn main() {
-    App::new()
-        .load_css_file("styles/openkit-design.css")
-        .run(|| {
-            col![16;
-                label!("Welcome", class: "hero-title"),
-                label!("A modern UI toolkit", class: "subtitle"),
-                button!("Get Started", Primary),
-                button!("Learn More", Outline),
-            ]
-        });
-}
-```
-
-### Using Tailwind CSS 4
-
-OpenKit includes Tailwind CSS 4 for generating beautiful, consistent styles:
-
-```bash
-# Install dependencies
-pnpm install
-
-# Build CSS
-pnpm run build
-
-# Watch for changes
-pnpm run watch
-```
-
-### CSS Classes
-
-The design system includes classes for:
-
-- **Typography**: `hero-title`, `title`, `heading`, `subtitle`, `body`, `caption`, `section-title`
-- **Buttons**: `btn-primary`, `btn-secondary`, `btn-outline`, `btn-ghost`, `btn-destructive`
-- **Cards**: `card`, `card-elevated`, `card-outlined`, `card-interactive`
-- **Badges**: `badge-primary`, `badge-success`, `badge-warning`, `badge-destructive`
-- **Layout**: `demo-section`, `demo-container`, `stat-card`
-
-### Custom CSS
-
-You can also write custom CSS:
+Style widgets with CSS:
 
 ```rust
 use openkit::prelude::*;
@@ -129,9 +92,12 @@ fn main() {
     App::new()
         .load_css(r#"
             .my-button {
-                background-color: #4f46e5;
-                border-radius: 12px;
+                background: linear-gradient(to-right, #667eea, #764ba2);
+                border-radius: 8px;
                 padding: 12px 24px;
+            }
+            .my-button:hover {
+                transform: scale(1.05);
             }
         "#)
         .run(|| {
@@ -175,6 +141,56 @@ let desktop = Desktop::new()
     .icon(DesktopIcon::new("home", "Home", "🏠").at(0, 0))
     .icon(DesktopIcon::new("files", "Files", "📁").at(0, 1));
 ```
+
+## Rendering Model
+
+OpenKit renders **its own chrome** - all window decorations, widgets, and UI elements are rendered by OpenKit itself using GPU acceleration. This ensures:
+
+- **Pixel-perfect consistency** across all platforms
+- **Full CSS control** over every visual element
+- **No platform UI dependencies** - just winit for windowing and wgpu for rendering
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Your Application                      │
+├─────────────────────────────────────────────────────────┤
+│                     OpenKit Widgets                      │
+│  (Button, Label, TextField, Window, Desktop, etc.)      │
+├─────────────────────────────────────────────────────────┤
+│                    OpenKit Renderer                      │
+│           wgpu (GPU) │ tiny-skia (CPU fallback)         │
+├─────────────────────────────────────────────────────────┤
+│                        winit                             │
+│              (Platform window creation)                  │
+├────────────┬────────────┬─────────────┬─────────────────┤
+│  Windows   │   macOS    │    Linux    │    FreeBSD      │
+│  (Win32)   │  (Cocoa)   │ (X11/Wayland)│     (X11)      │
+└────────────┴────────────┴─────────────┴─────────────────┘
+```
+
+### Platform Detection
+
+Each platform has detection utilities (no external UI libraries required):
+
+- **Windows**: Version detection, theme preference
+- **macOS**: Version detection, theme preference
+- **Linux**: Display server (X11/Wayland), desktop environment (GNOME, KDE, etc.)
+- **FreeBSD**: Desktop environment detection
+
+## Feature Flags
+
+```toml
+[dependencies]
+openkit = { version = "0.1", features = ["gpu", "macros"] }
+```
+
+| Feature | Description | Default |
+|---------|-------------|---------|
+| `gpu` | GPU-accelerated rendering via wgpu | ✅ |
+| `macros` | Declarative UI macros (`col!`, `button!`, etc.) | ✅ |
+| `wayland` | Wayland support (Linux) | ✅ |
+| `x11` | X11 support (Linux/FreeBSD) | ✅ |
+| `hdr` | HDR support (when available) | ❌ |
 
 ## License
 

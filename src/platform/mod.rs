@@ -1,11 +1,101 @@
 //! Platform abstraction layer.
 //!
 //! Provides a unified interface for window management and event handling
-//! across Windows, macOS, and Linux using winit.
+//! across Windows, macOS, Linux, and FreeBSD using winit.
+//!
+//! # OpenKit's Rendering Model
+//!
+//! OpenKit renders its own chrome (window decorations, widgets, etc.) using:
+//! - **wgpu** for GPU-accelerated rendering (Direct3D 12, Metal, Vulkan, OpenGL)
+//! - **tiny-skia** as a CPU fallback
+//!
+//! No platform-specific UI libraries are used. This ensures:
+//! - Pixel-perfect consistency across all platforms
+//! - Full control over styling via CSS
+//! - No dependency on system UI frameworks
+//!
+//! # Supported Platforms
+//!
+//! | Platform | Window Backend | GPU Backend |
+//! |----------|---------------|-------------|
+//! | Windows 10+ | winit (Win32) | wgpu (DX12/Vulkan) |
+//! | macOS 10.15+ | winit (Cocoa) | wgpu (Metal) |
+//! | Linux | winit (X11/Wayland) | wgpu (Vulkan/GL) |
+//! | FreeBSD | winit (X11) | wgpu (Vulkan/GL) |
+//!
+//! # Platform Submodules
+//!
+//! Platform-specific submodules provide detection utilities only:
+//! - [`windows`] - Windows version detection
+//! - [`macos`] - macOS version detection
+//! - [`linux`] - Display server and DE detection
+//! - [`freebsd`] - DE detection
 
 mod window;
 
+// Platform-specific modules
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "freebsd")]
+pub mod freebsd;
+
 pub use window::{Window, WindowBuilder, WindowConfig};
+
+/// Initialize platform-specific features.
+/// Call this early in your application startup.
+pub fn init() {
+    #[cfg(target_os = "windows")]
+    windows::init();
+
+    #[cfg(target_os = "macos")]
+    macos::init();
+
+    #[cfg(target_os = "linux")]
+    linux::init();
+
+    #[cfg(target_os = "freebsd")]
+    freebsd::init();
+}
+
+/// Get the current platform name.
+pub fn platform_name() -> &'static str {
+    #[cfg(target_os = "windows")]
+    return "Windows";
+
+    #[cfg(target_os = "macos")]
+    return "macOS";
+
+    #[cfg(target_os = "linux")]
+    return "Linux";
+
+    #[cfg(target_os = "freebsd")]
+    return "FreeBSD";
+
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd"
+    )))]
+    return "Unknown";
+}
+
+/// Check if the current platform is a desktop platform.
+pub fn is_desktop() -> bool {
+    cfg!(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd"
+    ))
+}
 
 use crate::event::{Event, KeyEvent, KeyEventKind, Key, Modifiers, MouseButton, MouseEvent, MouseEventKind, WindowEvent};
 use crate::geometry::Point;
@@ -42,7 +132,6 @@ impl Platform {
 
         let mut app = PlatformApp {
             handler: Box::new(handler),
-            cursor_position: Point::ZERO,
         };
 
         event_loop
@@ -80,8 +169,6 @@ pub enum PlatformEvent {
 #[allow(clippy::type_complexity)]
 struct PlatformApp {
     handler: Box<dyn FnMut(&ActiveEventLoop, PlatformEvent)>,
-    /// Last known cursor position for mouse input events
-    cursor_position: Point,
 }
 
 impl ApplicationHandler for PlatformApp {
@@ -118,20 +205,21 @@ impl ApplicationHandler for PlatformApp {
                 Some(Event::Window(WindowEvent::ThemeChanged { dark }))
             }
             WinitWindowEvent::CursorMoved { position, .. } => {
-                let pos = Point::new(position.x as f32, position.y as f32);
-                self.cursor_position = pos;
-                Some(Event::Mouse(MouseEvent::new(MouseEventKind::Move, pos)))
+                Some(Event::Mouse(MouseEvent::new(
+                    MouseEventKind::Move,
+                    Point::new(position.x as f32, position.y as f32),
+                )))
             }
             WinitWindowEvent::CursorEntered { .. } => {
                 Some(Event::Mouse(MouseEvent::new(
                     MouseEventKind::Enter,
-                    self.cursor_position,
+                    Point::ZERO,
                 )))
             }
             WinitWindowEvent::CursorLeft { .. } => {
                 Some(Event::Mouse(MouseEvent::new(
                     MouseEventKind::Leave,
-                    self.cursor_position,
+                    Point::ZERO,
                 )))
             }
             WinitWindowEvent::MouseInput { state, button, .. } => {
@@ -148,7 +236,7 @@ impl ApplicationHandler for PlatformApp {
                     winit::event::MouseButton::Other(id) => MouseButton::Other(id),
                 };
                 Some(Event::Mouse(
-                    MouseEvent::new(kind, self.cursor_position).with_button(button),
+                    MouseEvent::new(kind, Point::ZERO).with_button(button),
                 ))
             }
             WinitWindowEvent::MouseWheel { delta, .. } => {
@@ -162,7 +250,7 @@ impl ApplicationHandler for PlatformApp {
                 };
                 Some(Event::Mouse(MouseEvent {
                     kind: MouseEventKind::Scroll { delta_x, delta_y },
-                    position: self.cursor_position,
+                    position: Point::ZERO,
                     button: None,
                     modifiers: Modifiers::empty(),
                 }))

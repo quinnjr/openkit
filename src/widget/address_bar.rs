@@ -146,7 +146,7 @@ impl Widget for AddressBar {
         let border_color = if self.is_focused { theme.colors.accent } else { theme.colors.border };
 
         painter.fill_rounded_rect(rect, bg_color, BorderRadius::all(8.0));
-        painter.stroke_rounded_rect(rect, border_color, 1.0, BorderRadius::all(8.0));
+        painter.stroke_rounded_rect(rect, border_color, BorderRadius::all(8.0), 1.0);
 
         // Security indicator
         let security_x = rect.x() + 12.0;

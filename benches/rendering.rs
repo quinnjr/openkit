@@ -1,7 +1,6 @@
 //! Rendering pipeline benchmarks
 
-use criterion::{criterion_group, criterion_main, Criterion, BenchmarkId, Throughput};
-use std::hint::black_box;
+use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId, Throughput};
 use openkit::geometry::{Rect, Color, BorderRadius, Point};
 use openkit::render::{Painter, DrawCommand};
 
