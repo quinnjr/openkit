@@ -29,7 +29,7 @@ Add OpenKit to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-openkit = "0.1"
+openkit = "0.2"
 ```
 
 Create a simple application:
@@ -224,7 +224,7 @@ Each platform has detection utilities (no external UI libraries required):
 
 ```toml
 [dependencies]
-openkit = { version = "0.1", features = ["gpu", "macros"] }
+openkit = { version = "0.2", features = ["gpu", "macros"] }
 ```
 
 | Feature | Description | Default |
