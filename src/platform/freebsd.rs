@@ -1,7 +1,7 @@
 //! FreeBSD platform detection utilities.
 //!
 //! OpenKit renders its own chrome - this module only provides detection utilities.
-//! No FreeBSD-specific UI libraries are used; all rendering is done via wgpu/tiny-skia.
+//! No FreeBSD-specific UI libraries are used; all rendering is done via wgpu/skia-rs.
 //! Windowing is handled by winit (X11 on FreeBSD).
 
 #![cfg(target_os = "freebsd")]

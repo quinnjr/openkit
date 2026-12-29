@@ -1,0 +1,120 @@
+# Publishes this workspace's crates to crates.io with Trusted Publishing (OIDC).
+#
+# No registry token is stored anywhere: the job asks GitHub for an OIDC token,
+# and crates.io exchanges it for a publish token that lives about 30 minutes
+# and is revoked when the job ends. crates.io accepts it only from this repo,
+# this workflow file (release.yml) and the `crates-io` environment, as set in
+# each crate's Trusted Publishing settings on crates.io.
+#
+# Release flow: merge release/<version> into main, then push the tag
+# v<version> on that merge commit, where <version> is the `openkit` crate's
+# version. The job refuses a tag that does not match it or is not on main.
+# Every crate whose current version is not on crates.io yet is published,
+# dependencies first, so `openkit-macros` goes out whenever its version was
+# bumped, and a re-run after a partial publish picks up where it stopped.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the tag can be checked against main.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # No build cache here on purpose: a restored target/ from another run
+      # must not be able to influence what gets published.
+
+      - name: Check the tag and find unpublished crates
+        id: plan
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Publish order: every crate after the workspace crates it depends on.
+          crates=(openkit-macros openkit)
+          # The crate whose version the tag must carry.
+          primary=openkit
+          meta=$(cargo metadata --no-deps --format-version 1)
+          version_of() {
+            jq -r --arg n "$1" '.packages[] | select(.name == $n) | .version' <<<"$meta"
+          }
+          primary_version=$(version_of "$primary")
+          if [ -z "$primary_version" ]; then
+            echo "::error::$primary is not in this workspace"
+            exit 1
+          fi
+          if [ "${TAG#v}" != "$primary_version" ]; then
+            echo "::error::Tag $TAG does not match $primary's version $primary_version"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG is not on main"
+            exit 1
+          fi
+          # A re-run after a successful publish must not fail on "already exists".
+          todo=()
+          for crate in "${crates[@]}"; do
+            version=$(version_of "$crate")
+            if [ -z "$version" ]; then
+              echo "::error::$crate is not in this workspace"
+              exit 1
+            fi
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A "$crate-release-workflow (+https://github.com/$GITHUB_REPOSITORY)" \
+              "https://crates.io/api/v1/crates/$crate/$version")
+            if [ "$status" = "200" ]; then
+              echo "::notice::$crate $version is already on crates.io; skipping it"
+            elif [ "$status" = "404" ]; then
+              echo "$crate $version will be published"
+              todo+=("$crate")
+            else
+              echo "::error::crates.io answered HTTP $status for $crate $version"
+              exit 1
+            fi
+          done
+          echo "crates=${todo[*]}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with crates.io
+        if: steps.plan.outputs.crates != ''
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        if: steps.plan.outputs.crates != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATES: ${{ steps.plan.outputs.crates }}
+        run: |
+          set -euo pipefail
+          # Cargo waits for each crate to appear in the index before it
+          # returns, so the next crate's verify build can resolve it.
+          for crate in $CRATES; do
+            cargo publish --locked -p "$crate"
+          done

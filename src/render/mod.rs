@@ -1,6 +1,7 @@
 //! Rendering engine for OpenKit.
 //!
-//! Provides GPU-accelerated rendering using wgpu with a CPU fallback using tiny-skia.
+//! Provides GPU-accelerated rendering using wgpu with a CPU fallback using skia-rs,
+//! presented to the window through softbuffer.
 //!
 //! # GPU Acceleration
 //!
@@ -33,25 +34,127 @@ pub use gpu::{GpuRenderer, GpuConfig, GpuError, RenderStats, PowerPreference};
 use crate::geometry::{Color, Point, Rect, Size, BorderRadius};
 use crate::platform::Window;
 
+use std::num::NonZeroU32;
+
+use skia_rs_safe::canvas::raster::{PixelBuffer, Rasterizer};
+use skia_rs_safe::core::{Color as SkiaColor, Matrix};
+use skia_rs_safe::paint::{Paint, Style};
+use skia_rs_safe::path::{parse_svg_path, Path as SkiaPath, PathBuilder};
+
 /// The main renderer.
 pub struct Renderer {
     #[cfg(feature = "gpu")]
     gpu: Option<GpuRenderer>,
     cpu: CpuRenderer,
     text: TextRenderer,
+    /// Softbuffer surface for CPU rendering presentation
+    software_surface: Option<SoftwareSurface>,
+    /// Window reference for deferred surface creation
+    window: std::sync::Arc<winit::window::Window>,
+    /// Frame count for initial frames (to work around X11 timing)
+    frame_count: u32,
+}
+
+/// Software surface for CPU rendering presentation using softbuffer.
+struct SoftwareSurface {
+    #[allow(dead_code)]
+    context: softbuffer::Context<std::sync::Arc<winit::window::Window>>,
+    surface: softbuffer::Surface<std::sync::Arc<winit::window::Window>, std::sync::Arc<winit::window::Window>>,
+}
+
+impl SoftwareSurface {
+    #[allow(dead_code)]
+    fn new(window: &Window) -> Option<Self> {
+        Self::new_from_arc(window.inner_arc())
+    }
+    
+    fn new_from_arc(arc: std::sync::Arc<winit::window::Window>) -> Option<Self> {
+        let context = match softbuffer::Context::new(arc.clone()) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("Failed to create softbuffer context: {}", e);
+                return None;
+            }
+        };
+
+        let surface = match softbuffer::Surface::new(&context, arc) {
+            Ok(s) => s,
+            Err(e) => {
+                log::warn!("Failed to create softbuffer surface: {}", e);
+                return None;
+            }
+        };
+
+        Some(Self { context, surface })
+    }
+
+    fn present(&mut self, pixels: &[u8], width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+
+        // Resize surface if needed
+        if let Err(e) = self.surface.resize(
+            NonZeroU32::new(width).unwrap(),
+            NonZeroU32::new(height).unwrap(),
+        ) {
+            log::warn!("Failed to resize software surface: {}", e);
+            return;
+        }
+
+        // Get buffer and copy pixels
+        let mut buffer = match self.surface.buffer_mut() {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("Failed to get software surface buffer: {}", e);
+                return;
+            }
+        };
+
+        // Convert RGBA8 to the format softbuffer expects (0x00RRGGBB)
+        let pixel_count = (width * height) as usize;
+        for (i, pixel) in pixels.chunks_exact(4).take(pixel_count).enumerate() {
+            if i >= buffer.len() {
+                break;
+            }
+            let r = pixel[0] as u32;
+            let g = pixel[1] as u32;
+            let b = pixel[2] as u32;
+            buffer[i] = (r << 16) | (g << 8) | b;
+        }
+
+        // Present
+        if let Err(e) = buffer.present() {
+            log::warn!("Failed to present software surface: {}", e);
+        }
+    }
 }
 
 impl Renderer {
     /// Create a new renderer for a window.
+    ///
+    /// The GPU backend does not draw 2D primitives yet, so this always renders on the CPU
+    /// (skia-rs) and presents through softbuffer. Use [`Renderer::with_config`] to opt into
+    /// the GPU backend explicitly.
     pub fn new(window: &Window) -> Self {
         #[cfg(feature = "gpu")]
-        let gpu = GpuRenderer::new(window, GpuConfig::default()).ok();
+        let gpu: Option<GpuRenderer> = {
+            log::info!("GPU 2D rendering not yet implemented, using CPU rendering (skia-rs)");
+            None
+        };
 
+        #[cfg(not(feature = "gpu"))]
+        log::info!("Using CPU rendering (skia-rs)");
+
+        // Defer software surface creation until first resize to ensure window is mapped
         Self {
             #[cfg(feature = "gpu")]
             gpu,
             cpu: CpuRenderer::new(),
             text: TextRenderer::new(),
+            software_surface: None,
+            window: window.inner_arc(),
+            frame_count: 0,
         }
     }
 
@@ -64,6 +167,9 @@ impl Renderer {
             gpu,
             cpu: CpuRenderer::new(),
             text: TextRenderer::new(),
+            software_surface: None,
+            window: window.inner_arc(),
+            frame_count: 0,
         }
     }
 
@@ -74,6 +180,21 @@ impl Renderer {
             gpu.resize(size);
         }
         self.cpu.resize(size);
+        
+        // Create software surface on first resize (when window is mapped)
+        if self.software_surface.is_none() {
+            #[cfg(feature = "gpu")]
+            let should_create = self.gpu.is_none();
+            #[cfg(not(feature = "gpu"))]
+            let should_create = true;
+            
+            if should_create {
+                self.software_surface = SoftwareSurface::new_from_arc(self.window.clone());
+                if self.software_surface.is_some() {
+                    log::info!("Software surface created for CPU rendering presentation (deferred)");
+                }
+            }
+        }
     }
 
     /// Begin a new frame.
@@ -94,6 +215,20 @@ impl Renderer {
             return;
         }
         self.cpu.end_frame();
+
+        // Present CPU-rendered pixels to window using softbuffer
+        if let Some(surface) = &mut self.software_surface {
+            let size = self.cpu.size;
+            surface.present(self.cpu.pixels(), size.width as u32, size.height as u32);
+        }
+        
+        self.frame_count += 1;
+    }
+    
+    /// Returns true if we need to force another paint for X11 timing workaround.
+    /// Call this after end_frame() and force a repaint if it returns true.
+    pub fn needs_initial_frames(&self) -> bool {
+        self.frame_count <= 5
     }
 
     /// Get a painter for drawing.
@@ -130,6 +265,10 @@ impl Renderer {
 
     /// Draw an SVG path scaled to fit within the given rect.
     pub fn draw_path(&mut self, path: &str, rect: Rect, color: Color, viewbox: (f32, f32, f32, f32)) {
+        #[cfg(feature = "gpu")]
+        if self.gpu.is_some() {
+            return;
+        }
         self.cpu.draw_path(path, rect, color, viewbox);
     }
 
@@ -157,7 +296,7 @@ impl Renderer {
             // GPU path
             return;
         }
-        self.cpu.draw_text(text, position, color, size, &self.text);
+        self.cpu.draw_text(text, position, color, size, &mut self.text);
     }
 
     /// Draw a line.
@@ -193,16 +332,18 @@ impl Renderer {
     }
 }
 
-/// CPU renderer using tiny-skia.
+/// GPU renderer using wgpu.
+
+/// CPU renderer using skia-rs raster backend.
 pub struct CpuRenderer {
-    pixmap: tiny_skia::Pixmap,
+    pixel_buffer: PixelBuffer,
     size: Size,
 }
 
 impl CpuRenderer {
     pub fn new() -> Self {
         Self {
-            pixmap: tiny_skia::Pixmap::new(1, 1).unwrap(),
+            pixel_buffer: PixelBuffer::new(1, 1),
             size: Size::new(1.0, 1.0),
         }
     }
@@ -210,286 +351,184 @@ impl CpuRenderer {
     pub fn resize(&mut self, size: Size) {
         if size.width > 0.0 && size.height > 0.0 {
             self.size = size;
-            self.pixmap = tiny_skia::Pixmap::new(size.width as u32, size.height as u32)
-                .unwrap_or_else(|| tiny_skia::Pixmap::new(1, 1).unwrap());
+            let w = size.width as i32;
+            let h = size.height as i32;
+            self.pixel_buffer = PixelBuffer::new(w, h);
         }
     }
 
     pub fn begin_frame(&mut self, background: Color) {
         let [r, g, b, a] = background.to_rgba8();
-        self.pixmap.fill(tiny_skia::Color::from_rgba8(r, g, b, a));
+        // Fill all pixels with background color (RGBA format)
+        let pixels = &mut self.pixel_buffer.pixels;
+        for chunk in pixels.chunks_exact_mut(4) {
+            chunk[0] = r;
+            chunk[1] = g;
+            chunk[2] = b;
+            chunk[3] = a;
+        }
     }
 
     pub fn end_frame(&mut self) {
-        // Nothing to do for CPU renderer
+        // Pixels are already in the buffer, nothing to do
     }
 
     pub fn pixels(&self) -> &[u8] {
-        self.pixmap.data()
+        // PixelBuffer.pixels is already Vec<u8> in RGBA format
+        &self.pixel_buffer.pixels
     }
 
     pub fn draw_rect(&mut self, rect: Rect, color: Color, radius: BorderRadius) {
-        let [r, g, b, a] = color.to_rgba8();
-        let paint = tiny_skia::Paint {
-            shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(r, g, b, a)),
-            anti_alias: true,
-            ..Default::default()
-        };
-
-        if radius.is_zero() {
-            // Simple rectangle
-            let rect = tiny_skia::Rect::from_xywh(
-                rect.x(),
-                rect.y(),
-                rect.width(),
-                rect.height(),
-            );
-            if let Some(rect) = rect {
-                self.pixmap.fill_rect(rect, &paint, tiny_skia::Transform::identity(), None);
-            }
-        } else {
-            // Rounded rectangle
+        if !radius.is_zero() {
+            // Rounded rectangle: rasterize the corner path with skia-rs
             let path = create_rounded_rect_path(rect, radius);
-            self.pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), None);
+            let paint = fill_paint(color);
+            let mut rasterizer = Rasterizer::new(&mut self.pixel_buffer);
+            rasterizer.draw_path(&path, &paint);
+            return;
+        }
+
+        let [r, g, b, a] = color.to_rgba8();
+
+        // Manually fill pixels
+        let x_start = rect.x().max(0.0) as i32;
+        let y_start = rect.y().max(0.0) as i32;
+        let x_end = (rect.x() + rect.width()).min(self.size.width) as i32;
+        let y_end = (rect.y() + rect.height()).min(self.size.height) as i32;
+        let stride = self.pixel_buffer.width;
+        
+        // PixelBuffer.pixels is Vec<u8> in RGBA format (4 bytes per pixel)
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let idx = ((y * stride + x) * 4) as usize;
+                if idx + 3 < self.pixel_buffer.pixels.len() {
+                    // Alpha blend if the color has transparency
+                    if a < 255 {
+                        let alpha = a as f32 / 255.0;
+                        let inv_alpha = 1.0 - alpha;
+                        self.pixel_buffer.pixels[idx] = (r as f32 * alpha + self.pixel_buffer.pixels[idx] as f32 * inv_alpha) as u8;
+                        self.pixel_buffer.pixels[idx + 1] = (g as f32 * alpha + self.pixel_buffer.pixels[idx + 1] as f32 * inv_alpha) as u8;
+                        self.pixel_buffer.pixels[idx + 2] = (b as f32 * alpha + self.pixel_buffer.pixels[idx + 2] as f32 * inv_alpha) as u8;
+                        self.pixel_buffer.pixels[idx + 3] = 255; // Result is opaque
+                    } else {
+                        self.pixel_buffer.pixels[idx] = r;
+                        self.pixel_buffer.pixels[idx + 1] = g;
+                        self.pixel_buffer.pixels[idx + 2] = b;
+                        self.pixel_buffer.pixels[idx + 3] = a;
+                    }
+                }
+            }
         }
     }
 
     pub fn draw_line(&mut self, from: Point, to: Point, color: Color, width: f32) {
         let [r, g, b, a] = color.to_rgba8();
-        let paint = tiny_skia::Paint {
-            shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(r, g, b, a)),
-            anti_alias: true,
-            ..Default::default()
-        };
+        let skia_color = SkiaColor::from_argb(a, r, g, b);
 
-        let mut path = tiny_skia::PathBuilder::new();
-        path.move_to(from.x, from.y);
-        path.line_to(to.x, to.y);
+        let mut paint = Paint::new();
+        paint.set_color(skia_color.into());
+        paint.set_style(Style::Stroke);
+        paint.set_stroke_width(width);
+        paint.set_anti_alias(true);
 
-        if let Some(path) = path.finish() {
-            let stroke = tiny_skia::Stroke {
-                width,
-                ..Default::default()
-            };
-            self.pixmap.stroke_path(&path, &paint, &stroke, tiny_skia::Transform::identity(), None);
-        }
+        let mut rasterizer = Rasterizer::new(&mut self.pixel_buffer);
+
+        let p0 = skia_rs_safe::core::Point::new(from.x, from.y);
+        let p1 = skia_rs_safe::core::Point::new(to.x, to.y);
+        rasterizer.draw_line(p0, p1, &paint);
     }
 
-    pub fn draw_text(&mut self, text: &str, position: Point, color: Color, size: f32, text_renderer: &TextRenderer) {
-        // Simple text rendering - in production would use cosmic-text for proper glyph rendering
-        // For now, just draw a placeholder
+    pub fn draw_text(&mut self, text: &str, position: Point, color: Color, size: f32, text_renderer: &mut TextRenderer) {
+        if text.is_empty() {
+            return;
+        }
+        
         let [r, g, b, a] = color.to_rgba8();
-        let _paint = tiny_skia::Paint {
-            shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(r, g, b, a)),
-            anti_alias: true,
-            ..Default::default()
-        };
-
-        // Draw a simple placeholder rectangle for text
-        let text_size = text_renderer.measure(text, size);
-        let rect = tiny_skia::Rect::from_xywh(
-            position.x,
-            position.y - size * 0.8, // Approximate baseline offset
-            text_size.width,
-            text_size.height,
-        );
-
-        // For MVP, we'll render text using cosmic-text's rasterization
-        // This is a simplified placeholder
-        if let Some(_rect) = rect {
-            // In a full implementation, we'd rasterize glyphs here
-            // For now, just indicate text area
+        
+        // Rasterize the text using cosmic-text
+        let (text_width, text_height, text_pixels) = text_renderer.rasterize(text, size, [r, g, b, a]);
+        
+        if text_width == 0 || text_height == 0 {
+            return;
+        }
+        
+        // Blit text pixels to the pixel buffer
+        // position.y is the baseline, so offset up by most of the text height
+        let dest_x = position.x as i32;
+        let dest_y = (position.y - size * 0.8) as i32;
+        let stride = self.pixel_buffer.width;
+        let dest_pixels = &mut self.pixel_buffer.pixels;
+        
+        for ty in 0..text_height as i32 {
+            for tx in 0..text_width as i32 {
+                let src_idx = ((ty as u32 * text_width + tx as u32) * 4) as usize;
+                let dx = dest_x + tx;
+                let dy = dest_y + ty;
+                
+                if dx >= 0 && dy >= 0 && dx < stride && dy < (self.size.height as i32) {
+                    let dest_idx = ((dy * stride + dx) * 4) as usize;
+                    
+                    if src_idx + 3 < text_pixels.len() && dest_idx + 3 < dest_pixels.len() {
+                        let src_a = text_pixels[src_idx + 3] as f32 / 255.0;
+                        
+                        if src_a > 0.0 {
+                            // Alpha blend
+                            let inv_a = 1.0 - src_a;
+                            dest_pixels[dest_idx] = (text_pixels[src_idx] as f32 + dest_pixels[dest_idx] as f32 * inv_a) as u8;
+                            dest_pixels[dest_idx + 1] = (text_pixels[src_idx + 1] as f32 + dest_pixels[dest_idx + 1] as f32 * inv_a) as u8;
+                            dest_pixels[dest_idx + 2] = (text_pixels[src_idx + 2] as f32 + dest_pixels[dest_idx + 2] as f32 * inv_a) as u8;
+                            dest_pixels[dest_idx + 3] = (text_pixels[src_idx + 3] as f32 + dest_pixels[dest_idx + 3] as f32 * inv_a) as u8;
+                        }
+                    }
+                }
+            }
         }
     }
 
     /// Draw an SVG path scaled to fit within the given rect.
-    /// Parses basic SVG path commands: M, L, C, Q, Z (and lowercase variants).
+    /// Supports the full SVG path syntax (M, L, H, V, C, S, Q, T, A, Z and relative forms).
     pub fn draw_path(&mut self, path_str: &str, rect: Rect, color: Color, viewbox: (f32, f32, f32, f32)) {
-        let [r, g, b, a] = color.to_rgba8();
-        let paint = tiny_skia::Paint {
-            shader: tiny_skia::Shader::SolidColor(tiny_skia::Color::from_rgba8(r, g, b, a)),
-            anti_alias: true,
-            ..Default::default()
+        let (vb_x, vb_y, vb_w, vb_h) = viewbox;
+        if vb_w <= 0.0 || vb_h <= 0.0 {
+            return;
+        }
+
+        let path = match parse_svg_path(path_str) {
+            Ok(path) => path,
+            Err(e) => {
+                log::warn!("Failed to parse SVG path: {}", e);
+                return;
+            }
         };
 
         // Calculate scale and offset to fit path in rect
-        let (vb_x, vb_y, vb_w, vb_h) = viewbox;
         let scale_x = rect.width() / vb_w;
         let scale_y = rect.height() / vb_h;
         let scale = scale_x.min(scale_y);
         let offset_x = rect.x() - vb_x * scale + (rect.width() - vb_w * scale) / 2.0;
         let offset_y = rect.y() - vb_y * scale + (rect.height() - vb_h * scale) / 2.0;
+        let matrix = Matrix::translate(offset_x, offset_y).concat(&Matrix::scale(scale, scale));
 
-        if let Some(path) = parse_svg_path(path_str) {
-            let transform = tiny_skia::Transform::from_scale(scale, scale)
-                .post_translate(offset_x, offset_y);
-            self.pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, None);
-        }
+        let paint = fill_paint(color);
+        let mut rasterizer = Rasterizer::new(&mut self.pixel_buffer);
+        rasterizer.set_matrix(&matrix);
+        rasterizer.draw_path(&path, &paint);
     }
 }
 
-/// Parse a simplified SVG path string into a tiny_skia::Path.
-/// Supports: M/m, L/l, H/h, V/v, C/c, Q/q, A/a, Z/z
-fn parse_svg_path(path_str: &str) -> Option<tiny_skia::Path> {
-    let mut pb = tiny_skia::PathBuilder::new();
-    let mut current_x = 0.0f32;
-    let mut current_y = 0.0f32;
-    let mut start_x = 0.0f32;
-    let mut start_y = 0.0f32;
-
-    // Tokenize: split on commands while keeping the command letter
-    let mut chars = path_str.chars().peekable();
-    let mut current_cmd = ' ';
-
-    while chars.peek().is_some() {
-        // Skip whitespace and commas
-        while chars.peek().map(|c| c.is_whitespace() || *c == ',').unwrap_or(false) {
-            chars.next();
-        }
-
-        // Check for command letter
-        if let Some(&c) = chars.peek() {
-            if c.is_ascii_alphabetic() {
-                current_cmd = c;
-                chars.next();
-                continue;
-            }
-        }
-
-        // Parse numbers based on current command
-        let mut nums = Vec::new();
-        let count_needed = match current_cmd.to_ascii_uppercase() {
-            'M' | 'L' => 2,
-            'H' | 'V' => 1,
-            'C' => 6,
-            'S' => 4,
-            'Q' => 4,
-            'T' => 2,
-            'A' => 7,
-            'Z' => 0,
-            _ => 0,
-        };
-
-        for _ in 0..count_needed {
-            // Skip whitespace and commas
-            while chars.peek().map(|c| c.is_whitespace() || *c == ',').unwrap_or(false) {
-                chars.next();
-            }
-
-            // Parse number
-            let mut num_str = String::new();
-            if chars.peek() == Some(&'-') || chars.peek() == Some(&'+') {
-                num_str.push(chars.next().unwrap());
-            }
-            while chars.peek().map(|c| c.is_ascii_digit() || *c == '.').unwrap_or(false) {
-                num_str.push(chars.next().unwrap());
-            }
-            // Handle scientific notation
-            if chars.peek() == Some(&'e') || chars.peek() == Some(&'E') {
-                num_str.push(chars.next().unwrap());
-                if chars.peek() == Some(&'-') || chars.peek() == Some(&'+') {
-                    num_str.push(chars.next().unwrap());
-                }
-                while chars.peek().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-                    num_str.push(chars.next().unwrap());
-                }
-            }
-            if let Ok(n) = num_str.parse::<f32>() {
-                nums.push(n);
-            }
-        }
-
-        let is_relative = current_cmd.is_ascii_lowercase();
-        match current_cmd.to_ascii_uppercase() {
-            'M' if nums.len() >= 2 => {
-                let (x, y) = if is_relative {
-                    (current_x + nums[0], current_y + nums[1])
-                } else {
-                    (nums[0], nums[1])
-                };
-                pb.move_to(x, y);
-                current_x = x;
-                current_y = y;
-                start_x = x;
-                start_y = y;
-            }
-            'L' if nums.len() >= 2 => {
-                let (x, y) = if is_relative {
-                    (current_x + nums[0], current_y + nums[1])
-                } else {
-                    (nums[0], nums[1])
-                };
-                pb.line_to(x, y);
-                current_x = x;
-                current_y = y;
-            }
-            'H' if nums.len() >= 1 => {
-                let x = if is_relative { current_x + nums[0] } else { nums[0] };
-                pb.line_to(x, current_y);
-                current_x = x;
-            }
-            'V' if nums.len() >= 1 => {
-                let y = if is_relative { current_y + nums[0] } else { nums[0] };
-                pb.line_to(current_x, y);
-                current_y = y;
-            }
-            'C' if nums.len() >= 6 => {
-                let (x1, y1, x2, y2, x, y) = if is_relative {
-                    (current_x + nums[0], current_y + nums[1],
-                     current_x + nums[2], current_y + nums[3],
-                     current_x + nums[4], current_y + nums[5])
-                } else {
-                    (nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
-                };
-                pb.cubic_to(x1, y1, x2, y2, x, y);
-                current_x = x;
-                current_y = y;
-            }
-            'Q' if nums.len() >= 4 => {
-                let (x1, y1, x, y) = if is_relative {
-                    (current_x + nums[0], current_y + nums[1],
-                     current_x + nums[2], current_y + nums[3])
-                } else {
-                    (nums[0], nums[1], nums[2], nums[3])
-                };
-                pb.quad_to(x1, y1, x, y);
-                current_x = x;
-                current_y = y;
-            }
-            'A' if nums.len() >= 7 => {
-                // Arc: rx, ry, x-axis-rotation, large-arc-flag, sweep-flag, x, y
-                // tiny_skia doesn't have direct arc support, approximate with lines for now
-                let (x, y) = if is_relative {
-                    (current_x + nums[5], current_y + nums[6])
-                } else {
-                    (nums[5], nums[6])
-                };
-                // Fallback: just draw a line to the endpoint
-                pb.line_to(x, y);
-                current_x = x;
-                current_y = y;
-            }
-            'Z' => {
-                pb.close();
-                current_x = start_x;
-                current_y = start_y;
-            }
-            _ => {}
-        }
-    }
-
-    pb.finish()
+/// Create an anti-aliased fill paint for a color.
+fn fill_paint(color: Color) -> Paint {
+    let [r, g, b, a] = color.to_rgba8();
+    let mut paint = Paint::new();
+    paint.set_color(SkiaColor::from_argb(a, r, g, b).into());
+    paint.set_style(Style::Fill);
+    paint.set_anti_alias(true);
+    paint
 }
 
-impl Default for CpuRenderer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Create a rounded rectangle path.
-fn create_rounded_rect_path(rect: Rect, radius: BorderRadius) -> tiny_skia::Path {
-    let mut pb = tiny_skia::PathBuilder::new();
+/// Create a rounded rectangle path with per-corner radii.
+fn create_rounded_rect_path(rect: Rect, radius: BorderRadius) -> SkiaPath {
+    let mut pb = PathBuilder::new();
 
     let x = rect.x();
     let y = rect.y();
@@ -535,7 +574,13 @@ fn create_rounded_rect_path(rect: Rect, radius: BorderRadius) -> tiny_skia::Path
     }
 
     pb.close();
-    pb.finish().unwrap_or_else(|| tiny_skia::PathBuilder::new().finish().unwrap())
+    pb.build()
+}
+
+impl Default for CpuRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Render error types.

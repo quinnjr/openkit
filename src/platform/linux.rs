@@ -1,7 +1,7 @@
 //! Linux platform detection utilities.
 //!
 //! OpenKit renders its own chrome - this module only provides detection utilities.
-//! No Linux-specific UI libraries are used; all rendering is done via wgpu/tiny-skia.
+//! No Linux-specific UI libraries are used; all rendering is done via wgpu/skia-rs.
 //! Windowing is handled by winit (supporting both X11 and Wayland).
 
 #![cfg(target_os = "linux")]
